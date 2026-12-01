@@ -1,0 +1,15 @@
+[package]
+name = "depth-pro-wasm"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+depth-pro = { path = "../depth-pro", features = ["wasm"], default-features = false }
+wasm-bindgen.workspace = true
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["--enable-bulk-memory-opt", "-O3", "--enable-nontrapping-float-to-int", "--enable-simd"]

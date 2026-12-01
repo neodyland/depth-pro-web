@@ -1,0 +1,14 @@
+[package]
+name = "depth-pro"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fearless_simd.workspace = true
+safetensors.workspace = true
+web-time = { workspace = true, optional = true }
+
+[features]
+default = ["rust"]
+wasm = ["dep:web-time"]
+rust = []

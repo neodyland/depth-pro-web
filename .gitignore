@@ -1,0 +1,6 @@
+.cache/
+target/
+node_modules/
+depth-pro-wasm/js/build/
+AGENTS.md
+*.safetensors

@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>depth pro 2</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        font-family:
+          system-ui,
+          -apple-system,
+          "Segoe UI",
+          sans-serif;
+        max-width: 720px;
+        margin: 40px auto;
+        padding: 0 16px;
+        color: #222;
+      }
+      h1 {
+        font-size: 1.25rem;
+        font-weight: 600;
+        margin: 0 0 12px;
+      }
+      .row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        margin: 8px 0;
+        font-size: 14px;
+      }
+      input[type="file"] {
+        font-size: 13px;
+      }
+      select,
+      input[type="number"] {
+        padding: 4px 6px;
+        font-size: 14px;
+        border: 1px solid #ccc;
+        border-radius: 6px;
+      }
+      input[type="number"] {
+        width: 90px;
+      }
+      button {
+        padding: 8px 18px;
+        font-size: 15px;
+        border: none;
+        border-radius: 6px;
+        background: #2563eb;
+        color: #fff;
+        cursor: pointer;
+      }
+      button:hover {
+        background: #1d4ed8;
+      }
+      button:disabled {
+        background: #9ca3af;
+        cursor: default;
+      }
+      canvas {
+        width: 100%;
+        margin-top: 14px;
+        border-radius: 8px;
+        border: 1px solid #eee;
+        touch-action: none;
+      }
+      #status,
+      #err {
+        font-size: 13px;
+        font-family: ui-monospace, monospace;
+        color: #888;
+        min-height: 1em;
+      }
+      #err {
+        color: #dc2626;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Depth Pro 2 <span id="status"></span></h1>
+    <div class="row">
+      <input type="file" id="file" accept="image/*" />
+      <select id="size">
+        <option value="256">256px</option>
+        <option value="384" selected>384px</option>
+        <option value="512">512px</option>
+        <option value="0">full</option>
+      </select>
+      <select id="view">
+        <option value="3d" selected>3d tilt</option>
+        <option value="depth">depth</option>
+      </select>
+      <button id="btn" disabled>Run</button>
+    </div>
+    <canvas id="out"></canvas>
+    <p id="err"></p>
+    <p id="status2" class="row" style="color: #888; font-size: 12px">
+      tilt your phone to look around. on a desktop, move the pointer over the image. inference runs
+      in wasm and may take a minute on mobile devices.
+    </p>
+
+    <script type="module">
+      import { infer, load } from "./depth-pro.js";
+
+      const $ = (id) => document.getElementById(id);
+      const cv = $("out");
+      const ctx = cv.getContext("2d");
+      let img = null;
+      let depth = null;
+      let targetX = 0;
+      let targetY = 0;
+      let curX = 0;
+      let curY = 0;
+      let motionAt = 0;
+      let busy = false;
+
+      $("status").textContent = "loading weights...";
+      await load();
+      $("status").textContent = "";
+      $("btn").disabled = false;
+
+      function clamp(v, lo, hi) {
+        return v < lo ? lo : v > hi ? hi : v;
+      }
+
+      function onOrient(e) {
+        if (e.beta == null && e.gamma == null) return;
+        motionAt = performance.now();
+        const angle = (screen.orientation && screen.orientation.angle) || window.orientation || 0;
+        const g = e.gamma || 0;
+        const b = e.beta || 0;
+        let tx;
+        let ty;
+        if (angle === 90) {
+          tx = b;
+          ty = -g;
+        } else if (angle === 270 || angle === -90) {
+          tx = -b;
+          ty = g;
+        } else if (angle === 180) {
+          tx = -g;
+          ty = -b;
+        } else {
+          tx = g;
+          ty = b;
+        }
+        targetX = clamp(tx / 30, -1.5, 1.5);
+        targetY = clamp(ty / 30, -1.5, 1.5);
+      }
+
+      async function enableMotion() {
+        if (
+          typeof DeviceOrientationEvent !== "undefined" &&
+          typeof DeviceOrientationEvent.requestPermission === "function"
+        ) {
+          try {
+            const r = await DeviceOrientationEvent.requestPermission();
+            if (r !== "granted") {
+              $("err").textContent = "motion permission denied";
+              return;
+            }
+          } catch (e) {
+            $("err").textContent = "motion: " + (e.message ?? e);
+          }
+        }
+        window.addEventListener("deviceorientation", onOrient);
+      }
+
+      cv.addEventListener("pointermove", (e) => {
+        if (performance.now() - motionAt < 2000) return;
+        const r = cv.getBoundingClientRect();
+        targetX = ((e.clientX - r.left) / r.width - 0.5) * 2;
+        targetY = ((e.clientY - r.top) / r.height - 0.5) * 2;
+      });
+
+      $("file").addEventListener("change", () => {
+        const f = $("file").files[0];
+        if (f) pick(f);
+      });
+
+      async function pick(file) {
+        $("err").textContent = "";
+        try {
+          const bmp = await createImageBitmap(file);
+          const max = parseInt($("size").value, 10);
+          const s = max ? Math.min(max / bmp.width, max / bmp.height, 1) : 1;
+          const w = Math.max(32, Math.round((bmp.width * s) / 32) * 32);
+          const h = Math.max(32, Math.round((bmp.height * s) / 32) * 32);
+          const oc = document.createElement("canvas");
+          oc.width = w;
+          oc.height = h;
+          const octx = oc.getContext("2d");
+          octx.drawImage(bmp, 0, 0, w, h);
+          img = octx.getImageData(0, 0, w, h);
+          depth = null;
+          curX = curY = targetX = targetY = 0;
+          cv.width = w;
+          cv.height = h;
+          ctx.drawImage(oc, 0, 0);
+          $("status").textContent = `${w}x${h} ready`;
+        } catch (e) {
+          $("err").textContent = "image: " + (e.message ?? e);
+        }
+      }
+
+      function smooth(d, w, h) {
+        let a = d;
+        let b = new Float32Array(d.length);
+        for (let p = 0; p < 2; p++) {
+          for (let y = 0; y < h; y++) {
+            const o = y * w;
+            for (let x = 0; x < w; x++) {
+              const l = a[o + Math.max(0, x - 1)];
+              const r = a[o + Math.min(w - 1, x + 1)];
+              b[o + x] = (l + 2 * a[o + x] + r) * 0.25;
+            }
+          }
+          for (let x = 0; x < w; x++) {
+            for (let y = 0; y < h; y++) {
+              const u = a[Math.max(0, y - 1) * w + x];
+              const dwn = a[Math.min(h - 1, y + 1) * w + x];
+              b[y * w + x] = (u + 2 * a[y * w + x] + dwn) * 0.25;
+            }
+          }
+          [a, b] = [b, a];
+        }
+        return a;
+      }
+
+      function turbo(t) {
+        const stops = [
+          [48, 18, 59],
+          [70, 107, 227],
+          [40, 194, 141],
+          [211, 236, 52],
+          [248, 149, 14],
+          [122, 4, 3],
+        ];
+        const i = Math.min(Math.floor(t * (stops.length - 1)), stops.length - 2);
+        const f = clamp(t * (stops.length - 1) - i, 0, 1);
+        return [
+          stops[i][0] + (stops[i + 1][0] - stops[i][0]) * f,
+          stops[i][1] + (stops[i + 1][1] - stops[i][1]) * f,
+          stops[i][2] + (stops[i + 1][2] - stops[i][2]) * f,
+        ];
+      }
+
+      function render() {
+        if (!img || !depth) return;
+        const w = img.width;
+        const h = img.height;
+        curX += (targetX - curX) * 0.12;
+        curY += (targetY - curY) * 0.12;
+        const out = ctx.createImageData(w, h);
+        const src = img.data;
+        const dst = out.data;
+        const shift = 18;
+        const sx = -curX * shift;
+        const sy = -curY * shift;
+        const mode = $("view").value;
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < w; x++) {
+            const i = (y * w + x) * 4;
+            if (mode === "depth") {
+              const d = depth[y * w + x];
+              const c = turbo(d);
+              dst[i] = c[0];
+              dst[i + 1] = c[1];
+              dst[i + 2] = c[2];
+            } else {
+              const d = depth[y * w + x] - 0.5;
+              const u = clamp((x + sx * d) | 0, 0, w - 1);
+              const v = clamp((y + sy * d) | 0, 0, h - 1);
+              const j = (v * w + u) * 4;
+              dst[i] = src[j];
+              dst[i + 1] = src[j + 1];
+              dst[i + 2] = src[j + 2];
+            }
+            dst[i + 3] = 255;
+          }
+        }
+        ctx.putImageData(out, 0, 0);
+      }
+
+      function loop() {
+        if (img && depth) render();
+        requestAnimationFrame(loop);
+      }
+      requestAnimationFrame(loop);
+
+      $("btn").addEventListener("click", async () => {
+        if (!img || busy) return;
+        busy = true;
+        $("btn").disabled = true;
+        $("err").textContent = "";
+        await enableMotion();
+        $("status").textContent = "inferring...";
+        await new Promise((r) => setTimeout(r, 30));
+        const t0 = performance.now();
+        try {
+          const fpx = 0;
+          const { depth: d } = infer(img, fpx);
+          const w = img.width;
+          const h = img.height;
+          let mn = Infinity;
+          let mx = -Infinity;
+          for (let i = 0; i < d.length; i++) {
+            if (d[i] < mn) mn = d[i];
+            if (d[i] > mx) mx = d[i];
+          }
+          const span = Math.max(mx - mn, 1e-9);
+          const sm = smooth(d, w, h);
+          depth = new Float32Array(w * h);
+          for (let i = 0; i < depth.length; i++) {
+            depth[i] = (sm[i] - mn) / span;
+          }
+          const dt = performance.now() - t0;
+          $("status").textContent = `${(dt / 1000).toFixed(1)}s`;
+        } catch (e) {
+          $("err").textContent = "infer: " + (e.message ?? e);
+        } finally {
+          busy = false;
+          $("btn").disabled = false;
+        }
+      });
+
+      document.addEventListener("dragover", (e) => e.preventDefault());
+      document.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        const f = e.dataTransfer.files[0];
+        if (f && f.type.startsWith("image/")) pick(f);
+      });
+    </script>
+  </body>
+</html>
